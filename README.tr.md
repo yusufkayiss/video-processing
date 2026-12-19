@@ -68,7 +68,7 @@ graph TD
 
 ### Docker Compose ile Çalıştırma
 ```bash
-git clone [https://github.com/yusufkayiss/video-processing.git](https://github.com/yusufkayiss/video-processing.git)
+git clone https://github.com/yusufkayiss/video-processing.git
 cd video-processing
 docker compose up --build -d
 docker compose ps
