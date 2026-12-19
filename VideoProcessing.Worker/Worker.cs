@@ -1,4 +1,5 @@
 using System.Text;
+using Microsoft.Extensions.Configuration;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 
@@ -7,36 +8,42 @@ namespace VideoProcessing.Worker
     public class Worker : BackgroundService
     {
         private readonly ILogger<Worker> _logger;
-        private readonly string _hostname = "localhost";
-        private readonly string _queueName = "video-processing-queue";
+        private readonly string _hostname;
+        private readonly string _queueName;
         private IConnection? _connection;
         private IChannel? _channel;
 
-        public Worker(ILogger<Worker> logger)
+        public Worker(ILogger<Worker> logger, IConfiguration configuration)
         {
             _logger = logger;
+            _hostname = configuration["RabbitMQ:HostName"] ?? "localhost";
+            _queueName = configuration["RabbitMQ:QueueName"] ?? "video-processing-queue";
         }
 
-        // Worker Service ilk çalışmaya başladığında tetiklenen ana metot
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            var factory = new ConnectionFactory() { HostName = _hostname };
+            var factory = new ConnectionFactory { HostName = _hostname };
 
-            // 1. Asenkron olarak RabbitMQ bağlantısını kuruyoruz
             _connection = await factory.CreateConnectionAsync(stoppingToken);
             _channel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
 
-            // 2. Dinleyeceğimiz kuyruğu tanımlıyoruz (API'deki isimle birebir aynı)
-            await _channel.QueueDeclareAsync(queue: _queueName,
-                                            durable: true,
-                                            exclusive: false,
-                                            autoDelete: false,
-                                            arguments: null,
-                                            cancellationToken: stoppingToken);
+            await _channel.QueueDeclareAsync(
+                queue: _queueName,
+                durable: true,
+                exclusive: false,
+                autoDelete: false,
+                arguments: null,
+                cancellationToken: stoppingToken);
 
-            _logger.LogInformation(" [*] Tavşan uykudan uyandı, video mesajlarını bekliyor...");
+            // Aynı anda sadece 1 video işlensin
+            await _channel.BasicQosAsync(
+                prefetchSize: 0,
+                prefetchCount: 1,
+                global: false,
+                cancellationToken: stoppingToken);
 
-            // 3. Mesajları dinleyecek (Consumer) mekanizmayı hazırlıyoruz
+            _logger.LogInformation(" [*] Tavşan uykudan uyandı, video mesajlarını bekliyor... (Kuyruk: {QueueName})", _queueName);
+
             var consumer = new AsyncEventingBasicConsumer(_channel);
 
             consumer.ReceivedAsync += async (model, ea) =>
@@ -44,44 +51,56 @@ namespace VideoProcessing.Worker
                 var body = ea.Body.ToArray();
                 var videoPath = Encoding.UTF8.GetString(body);
 
-                _logger.LogInformation($" [⬇️] Kuyruktan yeni bir video yolu yakalandı: {videoPath}");
+                _logger.LogInformation(" [⬇️] Kuyruktan yeni bir video yolu yakalandı: {VideoPath}", videoPath);
 
                 try
                 {
-                    // 🎬 VIDEO İŞLEME SİMÜLASYONU START!
                     _logger.LogInformation(" [🎬] Video işleme (sıkıştırma) işlemi arka planda başlatıldı...");
 
                     for (int i = 10; i <= 100; i += 10)
                     {
-                        await Task.Delay(1000, stoppingToken); // Her saniye %10 ilerlesin
-                        _logger.LogInformation($"       [🔄] Video İşleniyor: %{i}");
+                        await Task.Delay(1000, stoppingToken);
+                        _logger.LogInformation("       [🔄] Video İşleniyor: %{Progress}", i);
                     }
 
                     _logger.LogInformation(" [✅] Tebrikler! Video pürüzsüzce işlendi ve hazır hale getirildi.");
 
-                    // 4. İşlem başarıyla bittiği için RabbitMQ'ya "Ben bu mesajı başarıyla erittim, kuyruktan silebilirsin" diyoruz.
-                    await _channel.BasicAckAsync(deliveryTag: ea.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
+                    await _channel.BasicAckAsync(
+                        deliveryTag: ea.DeliveryTag,
+                        multiple: false,
+                        cancellationToken: stoppingToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    _logger.LogWarning(" [⚠️] İşlem iptal edildi: {VideoPath}", videoPath);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError($" [❌] Video işlenirken bir sorun çıktı: {ex.Message}");
+                    _logger.LogError(ex, " [❌] Video işlenirken bir sorun çıktı: {VideoPath}", videoPath);
+
+                    if (_channel is { IsOpen: true })
+                    {
+                        await _channel.BasicNackAsync(
+                            deliveryTag: ea.DeliveryTag,
+                            multiple: false,
+                            requeue: false,
+                            cancellationToken: stoppingToken);
+                    }
                 }
             };
 
-            // 5. Dinleme işlemini başlatıyoruz
-            await _channel.BasicConsumeAsync(queue: _queueName,
-                                             autoAck: false, // Manuel onaylama açık (BasicAckAsync kullanabilmek için)
-                                             consumer: consumer,
-                                             cancellationToken: stoppingToken);
+            await _channel.BasicConsumeAsync(
+                queue: _queueName,
+                autoAck: false,
+                consumer: consumer,
+                cancellationToken: stoppingToken);
 
-            // Uygulama kapatılana kadar arka planı canlı tutuyoruz
             while (!stoppingToken.IsCancellationRequested)
             {
                 await Task.Delay(1000, stoppingToken);
             }
         }
 
-        // Uygulama tamamen durdurulduğunda bağlantıları düzgünce kapatıyoruz
         public override async Task StopAsync(CancellationToken cancellationToken)
         {
             if (_channel != null) await _channel.CloseAsync(cancellationToken);

@@ -1,9 +1,7 @@
 ﻿using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using System;
-using System.IO;
-using System.Threading.Tasks;
-using VideoProcessing.API.Services; // 1. Yazdığımız servisi görebilmesi için burayı ekledik
+using Microsoft.Extensions.Logging;
+using VideoProcessing.API.Services;
 
 namespace VideoProcessing.API.Controllers
 {
@@ -11,59 +9,81 @@ namespace VideoProcessing.API.Controllers
     [ApiController]
     public class VideosController : ControllerBase
     {
-        private readonly QueueService _queueService;
+        private const long MaxFileSizeBytes = 524288000; // 500 MB
+        private static readonly HashSet<string> AllowedExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".mp4", ".mov", ".mkv", ".avi", ".webm"
+        };
 
-        // 2. Constructor aracılığıyla QueueService'i buraya enjekte ediyoruz (Dependency Injection)
-        public VideosController(QueueService queueService)
+        private readonly IQueueService _queueService;
+        private readonly ILogger<VideosController> _logger;
+
+        public VideosController(IQueueService queueService, ILogger<VideosController> logger)
         {
             _queueService = queueService;
+            _logger = logger;
         }
-        [DisableRequestSizeLimit]
+
         // POST api/videos/upload
         [HttpPost("upload")]
-        public async Task<IActionResult> UploadVideo(IFormFile file)
+        [RequestSizeLimit(MaxFileSizeBytes)]
+        public async Task<IActionResult> UploadVideo(IFormFile? file, CancellationToken cancellationToken)
         {
-            // 1. Güvenlik Kontrolü: Dosya boş mu gelmiş?
             if (file == null || file.Length == 0)
             {
                 return BadRequest("Lütfen geçerli bir video dosyası yükleyin.");
             }
 
+            if (file.Length > MaxFileSizeBytes)
+            {
+                return BadRequest("Dosya boyutu maksimum 500 MB olabilir.");
+            }
+
+            var extension = Path.GetExtension(file.FileName);
+            if (string.IsNullOrWhiteSpace(extension) || !AllowedExtensions.Contains(extension))
+            {
+                return BadRequest("Desteklenmeyen dosya uzantısı. İzin verilenler: .mp4, .mov, .mkv, .avi, .webm");
+            }
+
+            string? filePath = null;
+
             try
             {
-                // 2. Videoları kaydedeceğimiz klasörü belirliyoruz
                 var uploadsFolder = Path.Combine(Directory.GetCurrentDirectory(), "UploadedVideos");
+                Directory.CreateDirectory(uploadsFolder);
 
-                // Eğer klasör bilgisayarda yoksa otomatik oluşturuyoruz
-                if (!Directory.Exists(uploadsFolder))
+                var uniqueFileName = $"{Guid.NewGuid()}{extension.ToLowerInvariant()}";
+                filePath = Path.Combine(uploadsFolder, uniqueFileName);
+
+                using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
-                    Directory.CreateDirectory(uploadsFolder);
+                    await file.CopyToAsync(stream, cancellationToken);
                 }
 
-                // 3. Çakışma olmasın diye dosya adının başına benzersiz bir ID (Guid) ekliyoruz
-                var uniqueFileName = $"{Guid.NewGuid()}_{file.FileName}";
-                var filePath = Path.Combine(uploadsFolder, uniqueFileName);
+                await _queueService.SendToQueueAsync(filePath, cancellationToken);
 
-                // 4. Videoyu sunucuya fiziksel olarak kaydediyoruz
-                using (var stream = new FileStream(filePath, FileMode.Create))
-                {
-                    await file.CopyToAsync(stream);
-                }
-
-                // 🔥 5. SİHİRLİ DOKUNUŞ: Videonun fiziksel yolunu RabbitMQ kuyruğuna fırlatıyoruz!D
-                await _queueService.SendToQueueAsync(filePath);
-
-                // 6. İşlem başarılı! Kullanıcıya mesaj ve dosya yolunu dönüyoruz
                 return Ok(new
                 {
                     Message = "Video sunucuya başarıyla yüklendi ve işleme kuyruğuna alındı!",
-                    SavedPath = filePath
+                    FileName = uniqueFileName
                 });
             }
             catch (Exception ex)
             {
-                // Bir hata oluşursa sunucu çökmesin, hatayı dönsün
-                return StatusCode(500, $"Sunucu hatası: {ex.Message}");
+                if (filePath != null && System.IO.File.Exists(filePath))
+                {
+                    try
+                    {
+                        System.IO.File.Delete(filePath);
+                    }
+                    catch (Exception cleanupEx)
+                    {
+                        _logger.LogWarning(cleanupEx, "Hata sonrası dosya temizlenemedi: {FilePath}", filePath);
+                    }
+                }
+
+                _logger.LogError(ex, "Video yükleme sırasında hata oluştu.");
+                return StatusCode(500, "Video yüklenirken beklenmeyen bir sunucu hatası oluştu.");
             }
         }
     }

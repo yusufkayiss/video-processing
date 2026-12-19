@@ -1,44 +1,45 @@
 ﻿using System.Text;
-using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
 using RabbitMQ.Client;
 
 namespace VideoProcessing.API.Services
 {
-    public class QueueService
+    public class QueueService : IQueueService
     {
-        private readonly string _hostname = "localhost";
-        private readonly string _queueName = "video-processing-queue";
+        private readonly string _hostname;
+        private readonly string _queueName;
 
-        public async Task SendToQueueAsync(string videoPath)
+        public QueueService(IConfiguration configuration)
         {
-            var factory = new ConnectionFactory() { HostName = _hostname };
+            _hostname = configuration["RabbitMQ:HostName"] ?? "localhost";
+            _queueName = configuration["RabbitMQ:QueueName"] ?? "video-processing-queue";
+        }
 
-            // 1. Bağlantıyı asenkron oluşturuyoruz
-            using var connection = await factory.CreateConnectionAsync();
+        public async Task SendToQueueAsync(string videoPath, CancellationToken cancellationToken = default)
+        {
+            var factory = new ConnectionFactory { HostName = _hostname };
 
-            // 2. DOĞRU METOT: CreateModelAsync yerine CreateChannelAsync kullanıyoruz!
-            using var channel = await connection.CreateChannelAsync();
+            using var connection = await factory.CreateConnectionAsync(cancellationToken);
+            using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken);
 
-            // 3. Kuyruk tanımlama
-            await channel.QueueDeclareAsync(queue: _queueName,
-                                            durable: true,
-                                            exclusive: false,
-                                            autoDelete: false,
-                                            arguments: null);
+            await channel.QueueDeclareAsync(
+                queue: _queueName,
+                durable: true,
+                exclusive: false,
+                autoDelete: false,
+                arguments: null,
+                cancellationToken: cancellationToken);
 
             var body = Encoding.UTF8.GetBytes(videoPath);
+            var properties = new BasicProperties { Persistent = true };
 
-            var properties = new BasicProperties
-            {
-                Persistent = true
-            };
-
-            // 4. Mesajı fırlatma
-            await channel.BasicPublishAsync(exchange: "",
-                                            routingKey: _queueName,
-                                            mandatory: false,
-                                            basicProperties: properties,
-                                            body: body);
+            await channel.BasicPublishAsync(
+                exchange: "",
+                routingKey: _queueName,
+                mandatory: false,
+                basicProperties: properties,
+                body: body,
+                cancellationToken: cancellationToken);
         }
     }
 }
