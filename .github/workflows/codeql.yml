@@ -1,0 +1,47 @@
+name: CodeQL
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  analyze:
+    name: Analyze (csharp)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: csharp
+          build-mode: manual
+
+      - name: Restore & Build
+        run: |
+          dotnet restore VideoProcessing.API/VideoProcessing.API.csproj
+          dotnet restore VideoProcessing.Worker/VideoProcessing.Worker.csproj
+          dotnet restore VideoProcessing.Tests/VideoProcessing.Tests.csproj
+          dotnet build VideoProcessing.API/VideoProcessing.API.csproj --configuration Release --no-restore
+          dotnet build VideoProcessing.Worker/VideoProcessing.Worker.csproj --configuration Release --no-restore
+          dotnet build VideoProcessing.Tests/VideoProcessing.Tests.csproj --configuration Release --no-restore
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:csharp"
